@@ -178,6 +178,85 @@ pub fn uninstall_cursor(config: &mut Value) -> usize {
     removed
 }
 
+const ANTIGRAVITY_EVENT: &str = "PreInvocation";
+/// Antigravity's `hooks.json` maps hook *names* to their events.
+const ANTIGRAVITY_NAME: &str = "pacenote";
+
+/// Register `command` as an Antigravity `PreInvocation` hook in `hooks.json`
+/// (`{"pacenote": {"PreInvocation": [{"type": "command", "command": ...}]}}`),
+/// or update an existing pacenote entry in place.
+pub fn install_antigravity(config: &mut Value, command: &str) -> Result<Change> {
+    let root = config
+        .as_object_mut()
+        .context("hooks.json must contain a JSON object")?;
+    let existing = root
+        .values_mut()
+        .filter_map(|hook| {
+            hook.get_mut(ANTIGRAVITY_EVENT)
+                .and_then(Value::as_array_mut)
+        })
+        .flatten()
+        .find(|h| {
+            h.get("command")
+                .and_then(Value::as_str)
+                .is_some_and(is_pacenote_hook)
+        });
+    if let Some(hook) = existing {
+        if hook["command"] == command {
+            return Ok(Change::Unchanged);
+        }
+        hook["command"] = json!(command);
+        return Ok(Change::Updated);
+    }
+    let entries = root
+        .entry(ANTIGRAVITY_NAME)
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .with_context(|| format!("`{ANTIGRAVITY_NAME}` in hooks.json must be an object"))?
+        .entry(ANTIGRAVITY_EVENT)
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .with_context(|| {
+            format!("`{ANTIGRAVITY_NAME}.{ANTIGRAVITY_EVENT}` in hooks.json must be an array")
+        })?;
+    entries.push(json!({ "type": "command", "command": command, "timeout": 10 }));
+    Ok(Change::Added)
+}
+
+/// Remove pacenote's Antigravity hook entries, and the named hooks that
+/// become empty as a result. Returns the number removed.
+pub fn uninstall_antigravity(config: &mut Value) -> usize {
+    let Some(root) = config.as_object_mut() else {
+        return 0;
+    };
+    let mut removed = 0;
+    root.retain(|_, hook| {
+        let Some(entries) = hook
+            .get_mut(ANTIGRAVITY_EVENT)
+            .and_then(Value::as_array_mut)
+        else {
+            return true;
+        };
+        let before = entries.len();
+        entries.retain(|h| {
+            !h.get("command")
+                .and_then(Value::as_str)
+                .is_some_and(is_pacenote_hook)
+        });
+        removed += before - entries.len();
+        if !entries.is_empty() || before == 0 {
+            return true;
+        }
+        // We emptied the event; drop it, and the hook if nothing else is left.
+        let Some(events) = hook.as_object_mut() else {
+            return true;
+        };
+        events.remove(ANTIGRAVITY_EVENT);
+        events.keys().any(|k| k != "enabled")
+    });
+    removed
+}
+
 /// Load a settings file; a missing or empty file is an empty object.
 pub fn load(path: &Path) -> Result<Value> {
     match fs::read_to_string(path) {
@@ -272,6 +351,50 @@ mod tests {
                                       "hooks": [{"type": "command", "command": "rtk hook claude"}]}]},
             "tui": "fullscreen"
         })
+    }
+
+    #[test]
+    fn antigravity_install_keeps_other_hooks_and_is_idempotent() {
+        let other =
+            json!({"rtk-rewrite": {"enabled": true, "PreToolUse": [{"matcher": "run_command"}]}});
+        let mut c = other.clone();
+        assert_eq!(install_antigravity(&mut c, CMD).unwrap(), Change::Added);
+        assert_eq!(c["rtk-rewrite"], other["rtk-rewrite"]);
+        assert_eq!(c["pacenote"]["PreInvocation"][0]["command"], CMD);
+        assert_eq!(c["pacenote"]["PreInvocation"][0]["type"], "command");
+
+        assert_eq!(install_antigravity(&mut c, CMD).unwrap(), Change::Unchanged);
+        let strict = "/opt/pacenote hook prompt --agent antigravity --strict";
+        assert_eq!(
+            install_antigravity(&mut c, strict).unwrap(),
+            Change::Updated
+        );
+        assert_eq!(c["pacenote"]["PreInvocation"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn antigravity_uninstall_removes_only_pacenote() {
+        let mut c = json!({"mine": {"PreInvocation": [{"command": "./remind.sh"}]}});
+        install_antigravity(&mut c, CMD).unwrap();
+        assert_eq!(uninstall_antigravity(&mut c), 1);
+        assert_eq!(
+            c,
+            json!({"mine": {"PreInvocation": [{"command": "./remind.sh"}]}})
+        );
+
+        // A pacenote-only hook disappears entirely; a missing one is a no-op.
+        let mut c = json!({});
+        install_antigravity(&mut c, CMD).unwrap();
+        assert_eq!(uninstall_antigravity(&mut c), 1);
+        assert_eq!(c, json!({}));
+        assert_eq!(uninstall_antigravity(&mut c), 0);
+    }
+
+    #[test]
+    fn antigravity_install_rejects_malformed_config() {
+        assert!(install_antigravity(&mut json!([]), CMD).is_err());
+        assert!(install_antigravity(&mut json!({"pacenote": 1}), CMD).is_err());
+        assert!(install_antigravity(&mut json!({"pacenote": {"PreInvocation": 1}}), CMD).is_err());
     }
 
     #[test]

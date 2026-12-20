@@ -30,8 +30,9 @@ enum Command {
         /// Which agent's transcripts to read
         #[arg(long, value_enum, default_value_t = StatsAgent::Claude)]
         agent: StatsAgent,
-        /// Transcript root (default: ~/.claude/projects, ~/.codex/sessions;
-        /// honours $CLAUDE_CONFIG_DIR and $CODEX_HOME). Needs a single --agent.
+        /// Transcript root (default: ~/.claude/projects, ~/.codex/sessions,
+        /// ~/.gemini/antigravity-cli/brain; honours $CLAUDE_CONFIG_DIR and
+        /// $CODEX_HOME). Needs a single --agent.
         #[arg(long)]
         root: Option<PathBuf>,
         /// Only include projects whose directory name contains this text
@@ -78,7 +79,8 @@ enum HookEvent {
     /// UserPromptSubmit: warn about vague or oversized prompts (adds no tokens)
     Prompt {
         /// Which agent is calling. Codex speaks Claude Code's protocol;
-        /// Cursor can only allow or hold, so it always holds flagged prompts
+        /// Cursor can only allow or hold, so it always holds flagged prompts;
+        /// Antigravity only warns (--rewrite is ignored)
         #[arg(long, value_enum, default_value_t = Agent::Claude)]
         agent: Agent,
         /// Include informational findings
@@ -139,7 +141,10 @@ enum StatsAgent {
     Codex,
     /// Not supported yet: Cursor keeps no readable token data locally
     Cursor,
-    /// Claude Code and Codex together
+    /// Antigravity CLI (`agy`)
+    #[value(alias = "agy")]
+    Antigravity,
+    /// Claude Code, Codex and Antigravity together
     All,
 }
 
@@ -149,7 +154,8 @@ impl StatsAgent {
             StatsAgent::Claude => vec![Agent::Claude],
             StatsAgent::Codex => vec![Agent::Codex],
             StatsAgent::Cursor => vec![Agent::Cursor],
-            StatsAgent::All => vec![Agent::Claude, Agent::Codex],
+            StatsAgent::Antigravity => vec![Agent::Antigravity],
+            StatsAgent::All => vec![Agent::Claude, Agent::Codex, Agent::Antigravity],
         }
     }
 }
@@ -264,10 +270,11 @@ struct SettingsTarget {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Scope {
-    /// ~/.claude/settings.json, ~/.codex/hooks.json or ~/.cursor/hooks.json (all projects)
+    /// ~/.claude/settings.json, ~/.codex/hooks.json, ~/.cursor/hooks.json or
+    /// ~/.gemini/config/hooks.json (all projects)
     User,
-    /// .claude/settings.json, .codex/hooks.json or .cursor/hooks.json in the
-    /// current directory (shared with the team)
+    /// .claude/settings.json, .codex/hooks.json, .cursor/hooks.json or
+    /// .agents/hooks.json in the current directory (shared with the team)
     Project,
     /// .claude/settings.local.json in the current directory (just you; Claude Code only)
     Local,
@@ -282,6 +289,7 @@ impl SettingsTarget {
             Agent::Claude => (".claude/settings.json", "settings.json"),
             Agent::Codex => (".codex/hooks.json", "hooks.json"),
             Agent::Cursor => (".cursor/hooks.json", "hooks.json"),
+            Agent::Antigravity => (".agents/hooks.json", "config/hooks.json"),
         };
         Ok(match self.scope {
             Scope::User => self.agent.config_dir()?.join(user_file),
@@ -319,6 +327,14 @@ fn main() -> Result<()> {
                     Ok((agent, root))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            // `all` means "whatever is installed": skip agents with no transcripts.
+            let roots = if agent == StatsAgent::All {
+                let found: Vec<_> = roots.iter().filter(|(_, r)| r.is_dir()).cloned().collect();
+                anyhow::ensure!(!found.is_empty(), "no agent transcripts found");
+                found
+            } else {
+                roots
+            };
             let stats =
                 stats::scan_agents(&roots, Filter { since, project }).with_context(|| {
                     let dirs: Vec<_> = roots.iter().map(|(_, r)| r.display().to_string()).collect();
@@ -383,7 +399,9 @@ fn main() -> Result<()> {
                     .map_or(0, |d| d.as_secs());
                 // Holding needs somewhere private to remember held prompts.
                 let state = hook::state_dir();
-                let out = if agent == Agent::Cursor {
+                let out = if agent == Agent::Antigravity {
+                    hook::antigravity_pre_invocation(&payload, min)
+                } else if agent == Agent::Cursor {
                     Some(match &state {
                         Some(state) => hook::cursor_before_submit(
                             &payload,
@@ -436,7 +454,16 @@ fn main() -> Result<()> {
                     let exe = std::env::current_exe().context("locating the pacenote binary")?;
                     warn_if_build_dir(&exe);
                     let mut args = Vec::new();
-                    if target.agent == Agent::Cursor {
+                    if target.agent == Agent::Antigravity {
+                        anyhow::ensure!(
+                            !rewrite,
+                            "--rewrite is not supported for Antigravity: its hooks can only warn"
+                        );
+                        args.extend(["--agent".to_string(), "antigravity".to_string()]);
+                        if strict {
+                            args.push("--strict".to_string());
+                        }
+                    } else if target.agent == Agent::Cursor {
                         // Cursor can only hold or allow, so rewriting is implied.
                         args.extend(["--agent".to_string(), "cursor".to_string()]);
                         args.extend(options.hook_args());
@@ -454,7 +481,9 @@ fn main() -> Result<()> {
             };
             let path = target.path()?;
             let mut settings = install::load(&path)?;
-            let change = if target.agent == Agent::Cursor {
+            let change = if target.agent == Agent::Antigravity {
+                install::install_antigravity(&mut settings, &command)?
+            } else if target.agent == Agent::Cursor {
                 install::install_cursor(&mut settings, &command)?
             } else {
                 install::install(&mut settings, &command)?
@@ -484,7 +513,9 @@ fn main() -> Result<()> {
         } => {
             let path = target.path()?;
             let mut settings = install::load(&path)?;
-            let removed = if target.agent == Agent::Cursor {
+            let removed = if target.agent == Agent::Antigravity {
+                install::uninstall_antigravity(&mut settings)
+            } else if target.agent == Agent::Cursor {
                 install::uninstall_cursor(&mut settings)
             } else {
                 install::uninstall(&mut settings)

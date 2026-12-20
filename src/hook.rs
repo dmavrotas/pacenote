@@ -213,6 +213,34 @@ pub fn cursor_before_submit(
     }
 }
 
+#[derive(Deserialize)]
+struct AntigravityInvocation {
+    #[serde(default, rename = "lastUserInput")]
+    last_user_input: String,
+    /// Index of the model call within the turn; 0 is the first one.
+    #[serde(default, rename = "invocationNum")]
+    invocation_num: u64,
+}
+
+/// Handle Antigravity's `PreInvocation` hook, which fires before *every*
+/// model call, so only the first call of a turn (the user's prompt) is
+/// linted. The warning is shown to the user as `user_markdown`; the model
+/// receives an empty system message, so the hook costs zero tokens.
+pub fn antigravity_pre_invocation(payload: &str, min_severity: Severity) -> Option<String> {
+    let input: AntigravityInvocation = serde_json::from_str(payload).ok()?;
+    if input.invocation_num != 0 {
+        return None;
+    }
+    let findings = findings(&input.last_user_input, min_severity);
+    (!findings.is_empty()).then(|| {
+        json!({ "injectSteps": [{ "systemMessage": {
+            "systemMessage": "",
+            "metadata": { "user_markdown": format_findings(&findings) },
+        } }] })
+        .to_string()
+    })
+}
+
 fn findings(prompt: &str, min_severity: Severity) -> Vec<Finding> {
     lint(prompt)
         .into_iter()
@@ -301,6 +329,30 @@ mod tests {
         let good = r#"{"prompt":"fix the panic in src/stats.rs so `cargo test` passes"}"#;
         assert_eq!(user_prompt_submit(good, Severity::Info), None);
         assert_eq!(user_prompt_submit("not json", Severity::Info), None);
+    }
+
+    #[test]
+    fn antigravity_warns_the_user_without_telling_the_model() {
+        let payload = r#"{"lastUserInput":"fix it","invocationNum":0}"#;
+        let out = antigravity_pre_invocation(payload, Severity::Warn).expect("finding");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let message = &v["injectSteps"][0]["systemMessage"];
+        assert_eq!(message["systemMessage"], "", "the model must see nothing");
+        assert!(
+            message["metadata"]["user_markdown"]
+                .as_str()
+                .unwrap()
+                .contains("vague-target")
+        );
+    }
+
+    #[test]
+    fn antigravity_lints_only_the_first_model_call_of_a_turn() {
+        let follow_up = r#"{"lastUserInput":"fix it","invocationNum":2}"#;
+        assert_eq!(antigravity_pre_invocation(follow_up, Severity::Warn), None);
+        let good = r#"{"lastUserInput":"fix the panic in src/stats.rs so `cargo test` passes"}"#;
+        assert_eq!(antigravity_pre_invocation(good, Severity::Info), None);
+        assert_eq!(antigravity_pre_invocation("not json", Severity::Info), None);
     }
 
     fn held(payload: &str, dir: &Path, now: u64, rewrite: &str) -> Option<Value> {
