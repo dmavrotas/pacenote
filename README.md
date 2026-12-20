@@ -38,7 +38,8 @@ pacenote stats                       # all projects
 pacenote stats -p myrepo --since 2026-10-01
 pacenote stats --json | jq .tools    # machine-readable
 pacenote stats --agent codex         # OpenAI Codex CLI rollouts
-pacenote stats --agent all           # Claude Code + Codex, with a BY AGENT table
+pacenote stats --agent antigravity   # Antigravity CLI (agy) conversations
+pacenote stats --agent all           # every installed agent, with a BY AGENT table
 pacenote lint "fix the bug"
 ```
 
@@ -136,20 +137,24 @@ To have the hook do it, run `pacenote hook install --rewrite`. Then:
 
 ## Agents
 
-| | Claude Code | OpenAI Codex | Cursor |
-|---|---|---|---|
-| `stats` | yes | yes (`~/.codex/sessions`, honours `$CODEX_HOME`) | not yet: Cursor keeps no readable token data locally |
-| prompt hook | `UserPromptSubmit` | `UserPromptSubmit` (same protocol) | `beforeSubmitPrompt` |
-| install | `pacenote hook install` | `pacenote hook install --agent codex` | `pacenote hook install --agent cursor` |
+| | Claude Code | OpenAI Codex | Cursor | Antigravity CLI |
+|---|---|---|---|---|
+| `stats` | yes | yes (`~/.codex/sessions`, honours `$CODEX_HOME`) | not yet: Cursor keeps no readable token data locally | yes (`~/.gemini/antigravity-cli/brain`) |
+| prompt hook | `UserPromptSubmit` | `UserPromptSubmit` (same protocol) | `beforeSubmitPrompt` | `PreInvocation` (warns only) |
+| install | `pacenote hook install` | `pacenote hook install --agent codex` | `pacenote hook install --agent cursor` | `pacenote hook install --agent antigravity` (alias `agy`) |
 
 ```sh
 pacenote hook install --agent codex    # ~/.codex/hooks.json; then approve it in /hooks inside Codex
 pacenote hook install --agent cursor   # ~/.cursor/hooks.json (or --scope project: .cursor/hooks.json)
+pacenote hook install --agent agy      # ~/.gemini/config/hooks.json (or --scope project: .agents/hooks.json)
 ```
 
 - **Codex** only runs hooks you've trusted, so open `/hooks` once after installing. Warnings, file hints and held prompts behave as in Claude Code.
 - **Cursor's hook can only allow or block a prompt**: it can't show a non-blocking warning or add context. So the Cursor hook *holds* prompts with a warn-level finding (a vague target, a large paste) and shows the local rewrite in the message; everything else passes silently. Resubmit the original unchanged to send it as-is. Held prompts are remembered in `$PACENOTE_STATE_DIR`, else `$XDG_STATE_HOME/pacenote`, else `~/.local/state/pacenote` (created private to you); if that directory can't be created, nothing is held.
+- **Antigravity's `PreInvocation` hook fires before every model call**, so pacenote lints only the first call of each turn (`invocationNum` 0), which carries your prompt. The warning is shown to you through `user_markdown` while the model receives an empty system message, so it still adds zero tokens. The hook can't hold a prompt, so `--rewrite` is rejected for Antigravity.
 - `--scope local` is Claude Code only.
+
+Antigravity `stats` read each conversation's `transcript_full.jsonl`, which `agy` doesn't document either. Its `input_tokens` excludes cached tokens (reported as cache reads; no cache writes), tool outputs are paired with calls in order because they carry no ids, and the project comes from the workspace recorded in `history.jsonl` (conversations started with `agy -p` aren't recorded there and show as `(unknown)`). The reasoning (`thinking`) tokens are not broken out.
 
 Codex support follows the rollout layout described in public issue reports; OpenAI doesn't document it, and it hasn't been verified against every Codex version. Codex's `input_tokens` includes cached tokens, so pacenote reports them as uncached input plus cache reads (Codex has no cache-write charge).
 
@@ -228,6 +233,7 @@ Latest results: [offline](bench/results/offline.md) · [end-to-end](bench/result
 - [x] Grounded local rewriting: trim pastes, name the likely file, otherwise leave the prompt alone
 - [x] Codex CLI: `stats` and the prompt hook
 - [x] Cursor: the prompt hook (holds flagged prompts)
+- [x] Antigravity CLI: `stats` and the prompt hook (warns only)
 - [ ] Cursor `stats` (needs a verified read of its local usage data)
 - [ ] Parallel scanning for very large transcript directories
 

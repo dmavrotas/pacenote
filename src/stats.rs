@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::agent::Agent;
+use crate::transcript::antigravity::AntigravityParser;
 use crate::transcript::codex::CodexParser;
 use crate::transcript::{Event, Usage, parse_line};
 
@@ -17,6 +18,7 @@ pub const BYTES_PER_TOKEN: u64 = 4;
 
 const CLAUDE: &str = "claude";
 const CODEX: &str = "codex";
+const ANTIGRAVITY: &str = "antigravity";
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Totals {
@@ -168,6 +170,26 @@ impl Stats {
         })
     }
 
+    /// Ingest a whole Antigravity transcript. `session` is the conversation
+    /// id; `project` comes from the workspace it was started in.
+    pub fn ingest_antigravity_reader(
+        &mut self,
+        session: &str,
+        project: &str,
+        reader: impl BufRead,
+    ) -> io::Result<()> {
+        self.files_scanned += 1;
+        if !self.project_matches(project) {
+            return Ok(());
+        }
+        let mut parser = AntigravityParser::new(session);
+        for_each_line(reader, |line| match parser.parse_line(line) {
+            Some(events) if events.is_empty() => {}
+            Some(events) => self.apply(ANTIGRAVITY, project, events),
+            None => self.malformed_lines += 1,
+        })
+    }
+
     fn project_matches(&self, project: &str) -> bool {
         self.filter
             .project
@@ -193,6 +215,8 @@ pub fn scan(root: &Path, filter: Filter) -> io::Result<Stats> {
 ///
 /// Claude Code roots hold one directory per project; Codex roots hold
 /// `YYYY/MM/DD/rollout-*.jsonl` files whose project comes from their content.
+/// Antigravity roots hold one `<conversation>/.system_generated/logs/transcript_full.jsonl`
+/// each; projects come from the sibling `history.jsonl`.
 /// Cursor keeps no readable token data, so it is rejected.
 pub fn scan_agents(roots: &[(Agent, PathBuf)], filter: Filter) -> io::Result<Stats> {
     if roots.iter().any(|(agent, _)| *agent == Agent::Cursor) {
@@ -206,6 +230,7 @@ pub fn scan_agents(roots: &[(Agent, PathBuf)], filter: Filter) -> io::Result<Sta
         match agent {
             Agent::Claude => scan_claude(&mut stats, root)?,
             Agent::Codex => scan_codex(&mut stats, root)?,
+            Agent::Antigravity => scan_antigravity(&mut stats, root)?,
             Agent::Cursor => unreachable!("rejected above"),
         }
     }
@@ -246,6 +271,52 @@ fn scan_codex(stats: &mut Stats, root: &Path) -> io::Result<()> {
             .file_stem()
             .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
         stats.ingest_codex_reader(&session, BufReader::new(File::open(&file)?))?;
+    }
+    Ok(())
+}
+
+/// Conversation id -> workspace directory name, from `history.jsonl` next to
+/// the transcript root. Transcripts don't record where they ran.
+fn antigravity_projects(root: &Path) -> HashMap<String, String> {
+    let Some(file) = root
+        .parent()
+        .and_then(|dir| File::open(dir.join("history.jsonl")).ok())
+    else {
+        return HashMap::new();
+    };
+    let mut projects = HashMap::new();
+    let _ = for_each_line(BufReader::new(file), |line| {
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+            return;
+        };
+        let name = entry["workspace"]
+            .as_str()
+            .and_then(|w| Path::new(w).file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        if let (Some(id), Some(name)) = (entry["conversationId"].as_str(), name) {
+            projects.entry(id.to_string()).or_insert(name);
+        }
+    });
+    projects
+}
+
+fn scan_antigravity(stats: &mut Stats, root: &Path) -> io::Result<()> {
+    let projects = antigravity_projects(root);
+    let mut conversations: Vec<_> = fs::read_dir(root)?
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_dir())
+        .collect();
+    conversations.sort_by_key(fs::DirEntry::file_name);
+    for dir in conversations {
+        let transcript = dir
+            .path()
+            .join(".system_generated/logs/transcript_full.jsonl");
+        let Ok(file) = File::open(&transcript) else {
+            continue; // not every conversation has a full transcript
+        };
+        let session = dir.file_name().to_string_lossy().into_owned();
+        let project = projects.get(&session).map_or("(unknown)", String::as_str);
+        stats.ingest_antigravity_reader(&session, project, BufReader::new(file))?;
     }
     Ok(())
 }

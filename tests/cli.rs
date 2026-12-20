@@ -177,6 +177,8 @@ fn stats_all_combines_agents_and_cursor_is_rejected() {
     let run = |agent: &str| {
         pacenote()
             .args(["stats", "--json", "--agent", agent])
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
             .env("CLAUDE_CONFIG_DIR", home.path().join("claude"))
             .env("CODEX_HOME", home.path().join("codex"))
             .output()
@@ -557,4 +559,160 @@ fn scope_local_is_claude_only_and_bad_cursor_input_is_allowed() {
         String::from_utf8_lossy(&out.stdout).trim(),
         r#"{"continue":true}"#
     );
+}
+
+/// A fixture `~/.gemini/antigravity-cli` with one conversation that ran a
+/// shell command, plus the `history.jsonl` that names its workspace.
+fn antigravity_fixture(gemini: &std::path::Path) {
+    let conversation = "c0ffee00-0000-0000-0000-000000000001";
+    write_jsonl(
+        &gemini
+            .join("antigravity-cli/brain")
+            .join(conversation)
+            .join(".system_generated/logs/transcript_full.jsonl"),
+        &[
+            json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                   "created_at": "2026-12-01T10:00:00Z", "content": "run the tests"}),
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                   "created_at": "2026-12-01T10:00:01Z", "model": "gemini-helium-high",
+                   "input_tokens": 100, "cache_read_tokens": 900, "output_tokens": 20,
+                   "tool_calls": [{"name": "run_command",
+                                   "args": {"CommandLine": "cd app && cargo test 2>&1"}}]}),
+            json!({"step_index": 2, "source": "MODEL", "type": "GENERIC",
+                   "created_at": "2026-12-01T10:00:02Z", "content": "x".repeat(4000)}),
+        ],
+    );
+    write_jsonl(
+        &gemini.join("antigravity-cli/history.jsonl"),
+        &[
+            json!({"display": "run the tests", "workspace": "/home/dev/demo",
+                 "conversationId": conversation}),
+        ],
+    );
+}
+
+#[test]
+fn stats_reads_antigravity_transcripts() {
+    let home = tempfile::tempdir().unwrap();
+    antigravity_fixture(&home.path().join(".gemini"));
+    let out = pacenote()
+        .args(["stats", "--json", "--agent", "agy"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["totals"]["api_calls"], 1);
+    assert_eq!(v["totals"]["cache_read_input_tokens"], 900);
+    assert_eq!(v["by_agent"]["antigravity"]["api_calls"], 1);
+    assert_eq!(v["by_project"]["demo"]["api_calls"], 1);
+    assert_eq!(v["tools"]["shell: cargo test"]["bytes"], 4000);
+}
+
+#[test]
+fn stats_all_skips_agents_that_are_not_installed() {
+    let home = tempfile::tempdir().unwrap();
+    antigravity_fixture(&home.path().join(".gemini"));
+    let run = |args: &[&str]| {
+        pacenote()
+            .arg("stats")
+            .args(args)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("CLAUDE_CONFIG_DIR", home.path().join("claude"))
+            .env("CODEX_HOME", home.path().join("codex"))
+            .output()
+            .unwrap()
+    };
+    let out = run(&["--json", "--agent", "all"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["by_agent"]["antigravity"]["api_calls"], 1);
+
+    // With nothing installed at all, say so rather than print an empty report.
+    let empty = tempfile::tempdir().unwrap();
+    let out = pacenote()
+        .args(["stats", "--agent", "all"])
+        .env("HOME", empty.path())
+        .env("USERPROFILE", empty.path())
+        .env("CLAUDE_CONFIG_DIR", empty.path().join("claude"))
+        .env("CODEX_HOME", empty.path().join("codex"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no agent transcripts"));
+}
+
+#[test]
+fn antigravity_hook_install_warn_and_uninstall_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("hooks.json");
+    let other =
+        json!({"rtk-rewrite": {"enabled": true, "PreToolUse": [{"matcher": "run_command"}]}});
+    fs::write(&file, other.to_string()).unwrap();
+    let install = |extra: &[&str]| {
+        pacenote()
+            .args(["hook", "install", "--agent", "antigravity", "--settings"])
+            .arg(&file)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let out = install(&[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let config: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(config["rtk-rewrite"], other["rtk-rewrite"]);
+    let command = config["pacenote"]["PreInvocation"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(
+        command.contains("hook prompt --agent antigravity"),
+        "{command}"
+    );
+
+    // The installed command warns on a vague first prompt, silently ignores later model calls.
+    let run = |payload: Value| {
+        run_with_stdin(
+            &["hook", "prompt", "--agent", "antigravity"],
+            &[],
+            &payload.to_string(),
+        )
+    };
+    let out = run(json!({"lastUserInput": "fix it", "invocationNum": 0}));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+            .as_str()
+            .unwrap()
+            .contains("vague-target")
+    );
+    let out = run(json!({"lastUserInput": "fix it", "invocationNum": 3}));
+    assert!(out.stdout.is_empty());
+
+    // Hold-and-rewrite needs a way to block a prompt, which Antigravity lacks.
+    let out = install(&["--rewrite"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--rewrite"));
+
+    let out = pacenote()
+        .args(["hook", "uninstall", "--agent", "antigravity", "--settings"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let config: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(config, other);
 }
